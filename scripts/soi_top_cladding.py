@@ -7,10 +7,40 @@ import numpy as np
 SOURCE = Path(__file__).resolve().parents[1] / "references" / "2-1UM-SIO2.txt"
 MATERIAL_NAME = "JNU_PECVD_1um_film"
 SPEED_OF_LIGHT = 299_792_458.0
+DEFAULT_FIT_RANGE_NM = (1450.0, 1650.0)
+
+
+def _configure_low_order_fit(model, name, band_nm, tolerance):
+    """固定材料拟合窗口，保留原光源、网格和时间步长。"""
+    low, high = band_nm
+    lo, hi = DEFAULT_FIT_RANGE_NM
+    if not lo <= low <= high <= hi:
+        # 其他工作波段用实际全带重新拟合，单点模式计算只用实测表。
+        lo, hi = low, high
+    settings = {
+        "tolerance": float(tolerance),
+        "max coefficients": 2,
+        "make fit passive": 1,
+        "improve numerical stability": 1,
+        "imaginary weight": 1,
+        "specify fit range": int(lo < hi),
+    }
+    if lo < hi:
+        # 先扩展再收窄，兼容原拟合窗口与目标窗口不相交的已有工程。
+        model.setmaterial(name, "specify fit range", 1)
+        if lo * 1e-9 >= float(model.getmaterial(name, "wavelength max")):
+            model.setmaterial(name, "wavelength max", hi * 1e-9)
+        settings.update({"wavelength min": lo * 1e-9, "wavelength max": hi * 1e-9})
+    for key, value in settings.items():
+        model.setmaterial(name, key, value)
+    for key, value in settings.items():
+        actual = float(model.getmaterial(name, key))
+        if not np.isclose(actual, value, rtol=1e-8, atol=0):
+            raise RuntimeError(f"上包层参数 {key} 回读为 {actual}，预期 {value}")
 
 
 def install_soi_top_cladding(model, wavelength_band_nm, *, name=MATERIAL_NAME, fit_tolerance=1e-7):
-    """核对波段覆盖，在已打开的 Layout 中创建材料并返回材料名。"""
+    """在 Layout 导入实测材料并设置低阶拟合。fit_tolerance=None 时保留既有拟合设置。"""
     if fit_tolerance is not None and (not np.isfinite(fit_tolerance) or fit_tolerance <= 0):
         raise ValueError("拟合容差必须为有限正数")
     table = np.loadtxt(SOURCE, skiprows=5)
@@ -33,12 +63,8 @@ def install_soi_top_cladding(model, wavelength_band_nm, *, name=MATERIAL_NAME, f
         material = model.addmaterial("Sampled data")
         model.setmaterial(material, "name", name)
         model.setmaterial(name, "sampled data", samples)
-    # 已存在的同名材料也要更新，避免复用旧工程中 0.1 的宽松容差。
     if fit_tolerance is not None:
-        model.setmaterial(name, "tolerance", float(fit_tolerance))
-        if not np.isclose(float(model.getmaterial(name, "tolerance")), fit_tolerance,
-                          rtol=1e-8, atol=0):
-            raise RuntimeError("材料拟合容差回读不一致")
+        _configure_low_order_fit(model, name, (low_nm, high_nm), fit_tolerance)
     return name
 
 
@@ -48,6 +74,11 @@ def check_fdtd_cladding_fit(model, wavelength_band_nm, *, name=MATERIAL_NAME):
     source_wl, source_n, _ = np.loadtxt(SOURCE, skiprows=5).T
     if not source_wl[0] <= low < high <= source_wl[-1]:
         raise ValueError("FDTD 拟合窗口必须位于原始样品波段内，且起点小于终点")
+    if model.getmaterial(name, "specify fit range"):
+        fit_min = float(model.getmaterial(name, "wavelength min")) * 1e9
+        fit_max = float(model.getmaterial(name, "wavelength max")) * 1e9
+        if low < fit_min - 1e-6 or high > fit_max + 1e-6:
+            raise ValueError("指定的材料拟合窗口未覆盖完整源带宽")
     wl = np.linspace(low, high, int(np.ceil(high - low)) + 1)
     freq = SPEED_OF_LIGHT / (wl * 1e-9)
     database = np.asarray(model.getindex(name, freq)).ravel()
